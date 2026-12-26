@@ -1,0 +1,9 @@
+2_data/
+3_temp/
+.vscode/
+__pycache__/
+build/
+*.pth
+*.pth.tar
+*.engine
+*.onnx

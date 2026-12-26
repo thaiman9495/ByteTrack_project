@@ -1,0 +1,102 @@
+# ByteTrack image for the RTX 4060 Ti (Ada, compute capability 8.9).
+#
+# Based on ByteTrack/Dockerfile. That one uses TensorRT 8.0, which cannot build
+# engines for RTX 40-series GPUs (TensorRT >= 8.5 is required).
+#
+#   base image   Ubuntu 20.04, Python 3.8, CUDA 12.1, TensorRT 8.6.1
+#   PyTorch      2.1.2 (cu121), torchvision 0.16.2
+#   torch2trt    v0.5.0 (supports TensorRT 8.6)
+#
+# ByteTrack itself is NOT in this image: run_docker_image_rtx4060ti.sh mounts the
+# offline repo at /workspace/ByteTrack. The build only reads it through temporary
+# bind mounts, so the build context must be the project root (the folder holding
+# ByteTrack/ and 1_thai_ws/):
+#   1_thai_ws/run/build_docker_image_rtx4060ti.sh
+# There is no .dockerignore, so do not add "COPY . .": it would copy 2_data and
+# 3_temp (many GB) into the image.
+FROM nvcr.io/nvidia/tensorrt:23.04-py3
+
+ENV DEBIAN_FRONTEND=noninteractive
+ARG USERNAME=jacky
+ARG WORKDIR=/workspace/ByteTrack
+
+RUN apt-get update && apt-get install -y \
+        automake autoconf libpng-dev nano python3-pip htop neofetch \
+        curl zip unzip libtool swig zlib1g-dev pkg-config \
+        python3-mock libpython3-dev libpython3-all-dev \
+        g++ gcc cmake make pciutils cpio gosu wget \
+        libgtk-3-dev libxtst-dev sudo apt-transport-https \
+        build-essential gnupg git xz-utils vim \
+        libva-drm2 libva-x11-2 vainfo libva-wayland2 libva-glx2 \
+        libva-dev libdrm-dev xorg xorg-dev protobuf-compiler \
+        openbox libx11-dev libgl1-mesa-glx libgl1-mesa-dev \
+        libtbb2 libtbb-dev libopenblas-dev libopenmpi-dev \
+    && sed -i 's/# set linenumbers/set linenumbers/g' /etc/nanorc \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/*
+
+# The slow, rarely changing dependencies come before the steps that read the
+# ByteTrack repo, so editing the repo does not download them again.
+RUN pip3 install --no-cache-dir \
+        torch==2.1.2+cu121 torchvision==0.16.2+cu121 \
+        --extra-index-url https://download.pytorch.org/whl/cu121
+
+# Version pins on top of ByteTrack's requirements.txt:
+#   numpy < 1.24    ByteTrack uses np.float, which numpy 1.24 removed
+#   opencv 4.8      newer releases require numpy 2
+#   protobuf 3.20   onnx 1.8.1 does not work with protobuf >= 4
+# cython_bbox compiles against numpy, so it is built without isolation to use
+# the pinned one. ipdb is imported by demo_track_jacky.py.
+RUN --mount=type=bind,source=ByteTrack/requirements.txt,target=/tmp/requirements.txt \
+    pip3 install --no-cache-dir -r /tmp/requirements.txt \
+        "numpy==1.23.5" "opencv-python==4.8.1.78" "protobuf==3.20.3" \
+        cython pycocotools gdown ipdb \
+    && pip3 install --no-cache-dir --no-build-isolation "numpy==1.23.5" cython_bbox
+
+RUN git clone --depth 1 --branch v0.5.0 https://github.com/NVIDIA-AI-IOT/torch2trt /workspace/torch2trt \
+    && cd /workspace/torch2trt \
+    && python3 setup.py install
+
+# Build dependencies of the C++ TensorRT demo (1_thai_ws/cpp/bytetrack_trt, run with
+# 1_thai_ws/run/run_demo_track_jacky_trt_cpp.sh). The base image has CUDA and TensorRT
+# for C++, but not these:
+#   libopencv-dev      OpenCV for C++: resize, drawing, writing the .webm video.
+#                      (pip's opencv-python only serves Python; it has no C++ headers.)
+#   libeigen3-dev      Eigen, used by the Kalman filter of the C++ BYTETracker.
+#   libavformat-dev libavcodec-dev libavutil-dev libswscale-dev
+#                      FFmpeg, used by the demo's own video reader (include/video_reader.h).
+#                      Ubuntu 20.04's OpenCV 4.2 drops the last frames of a video at end of
+#                      file (it does not flush the H.264 decoder): 310 of the 329 frames of
+#                      palace.mp4, while the Python demo reads all 329. Without these
+#                      packages the demo still builds, but falls back to OpenCV and loses
+#                      those frames.
+# A separate step, after the PyTorch layers, so adding it does not invalidate their cache.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libopencv-dev libeigen3-dev \
+        libavformat-dev libavcodec-dev libavutil-dev libswscale-dev \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN echo "root:root" | chpasswd \
+    && adduser --disabled-password --gecos "" "${USERNAME}" \
+    && echo "${USERNAME}:${USERNAME}" | chpasswd \
+    && echo "%${USERNAME}    ALL=(ALL)   NOPASSWD:    ALL" >> /etc/sudoers.d/${USERNAME} \
+    && chmod 0440 /etc/sudoers.d/${USERNAME}
+
+# Compile ByteTrack's C++ extension (yolox/_C*.so) from the bind-mounted repo. Only
+# the .so is kept, in /opt/bytetrack_ext; the run script puts it in the mounted repo.
+# "rw" lets the compiler write temporary files; they are discarded, and the repo on
+# the host is not changed.
+RUN --mount=type=bind,source=ByteTrack,target=/tmp/ByteTrack,rw \
+    cd /tmp/ByteTrack \
+    && python3 setup.py build_ext --build-lib /opt/bytetrack_ext
+
+# Empty mount point for the repo, added to Python's path so "import yolox" works
+# from any directory (this replaces "setup.py develop").
+RUN mkdir -p ${WORKDIR} \
+    && chown ${USERNAME}:${USERNAME} ${WORKDIR} \
+    && echo "${WORKDIR}" > /usr/local/lib/python3.8/dist-packages/bytetrack.pth \
+    && ldconfig
+
+USER ${USERNAME}
+WORKDIR ${WORKDIR}
